@@ -14,6 +14,8 @@ interface LogPageProps {
 
 type LogViewType = 'all' | 'today'
 
+const JOURNAL_DAY_START_HOUR = 6
+
 const pad2 = (value: number) => value.toString().padStart(2, '0')
 
 const parseLogDate = (value: string) => {
@@ -27,10 +29,20 @@ const formatLogPromptTime = (value: string) => {
   return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
 }
 
+const getCalendarDayKey = (date: Date) =>
+  `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+
+const getJournalDayKey = (date: Date) => {
+  const journalDate = new Date(date.getFullYear(), date.getMonth(), date.getDate())
+  if (date.getHours() < JOURNAL_DAY_START_HOUR) {
+    journalDate.setDate(journalDate.getDate() - 1)
+  }
+  return getCalendarDayKey(journalDate)
+}
+
 const getLogDayKey = (log: LogEvent) => {
   const date = parseLogDate(log.datetime)
-  if (!date) return log.datetime || 'unknown-date'
-  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+  return date ? getJournalDayKey(date) : log.datetime || 'unknown-date'
 }
 
 const formatLogDay = (dayKey: string) => {
@@ -44,6 +56,17 @@ const formatLogDay = (dayKey: string) => {
     day: 'numeric',
     year: 'numeric',
   })
+}
+
+const formatActualLogDate = (value: string) => {
+  const date = parseLogDate(value)
+  if (!date) return value
+  return `${pad2(date.getMonth() + 1)}/${pad2(date.getDate())}`
+}
+
+const isLogOnDifferentCalendarDay = (log: LogEvent, journalDayKey: string) => {
+  const date = parseLogDate(log.datetime)
+  return Boolean(date && getCalendarDayKey(date) !== journalDayKey)
 }
 
 const groupLogsByDay = (logs: LogEvent[]) => {
@@ -65,14 +88,7 @@ const groupLogsByDay = (logs: LogEvent[]) => {
 
 const isTodayLog = (log: LogEvent) => {
   const date = parseLogDate(log.datetime)
-  if (!date) return false
-
-  const today = new Date()
-  return (
-    date.getFullYear() === today.getFullYear() &&
-    date.getMonth() === today.getMonth() &&
-    date.getDate() === today.getDate()
-  )
+  return Boolean(date && getJournalDayKey(date) === getJournalDayKey(new Date()))
 }
 
 const LogPage = ({
@@ -359,18 +375,26 @@ const LogPage = ({
                     }}
                   >
                     <p>
-                      <button
-                        type="button"
-                        className="log-page-event-prefix"
-                        onClick={(event) => {
-                          event.stopPropagation()
-                          openLogActionMenu(log)
-                        }}
-                        aria-label="Open log actions"
-                        title="Open log actions"
-                      >
-                        <time dateTime={log.datetime}>{formatLogPromptTime(log.datetime)} &gt;</time>
-                      </button>
+                      <span className="log-page-event-prefix-column">
+                        <button
+                          type="button"
+                          className="log-page-event-prefix"
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            openLogActionMenu(log)
+                          }}
+                          aria-label="Open log actions"
+                          title="Open log actions"
+                        >
+                          <time dateTime={log.datetime}>{formatLogPromptTime(log.datetime)}</time>
+                          <span aria-hidden="true">&gt;</span>
+                        </button>
+                        {isLogOnDifferentCalendarDay(log, group.dayKey) && (
+                          <span className="log-page-event-actual-date" title="Actual calendar date">
+                            {formatActualLogDate(log.datetime)}
+                          </span>
+                        )}
+                      </span>
                       <span className="log-page-event-text">{log.text}</span>
                       {log.tags.length > 0 && (
                         <small className="log-page-event-tags">

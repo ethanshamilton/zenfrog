@@ -23,7 +23,7 @@
   border-radius: 4px;
   background: #050505;
   color: white;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-family: inherit;
   cursor: text;
 }
 

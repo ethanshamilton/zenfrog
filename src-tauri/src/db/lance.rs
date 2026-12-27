@@ -228,19 +228,26 @@ impl Db {
         &self,
         embedding: Vec<f64>,
         n: usize,
+        date_range: Option<(String, String)>,
     ) -> DbResult<Vec<(Entry, f64)>> {
         if !self.table_exists("journal").await? || embedding.is_empty() {
             return Ok(vec![]);
         }
         let query = embedding.into_iter().map(|v| v as f32).collect::<Vec<_>>();
         let table = self.conn.open_table("journal").execute().await?;
-        let stream = table
+        let mut vector_query = table
             .query()
             .limit(n)
             .nearest_to(query.as_slice())?
-            .distance_type(DistanceType::Cosine)
-            .execute()
-            .await?;
+            .distance_type(DistanceType::Cosine);
+        if let Some((start, end)) = date_range {
+            vector_query = vector_query.only_if(format!(
+                "date >= '{}' AND date <= '{}'",
+                escape_sql(&start),
+                escape_sql(&end)
+            ));
+        }
+        let stream = vector_query.execute().await?;
         let batches = stream.try_collect::<Vec<_>>().await?;
         let mut entries = entries_from_batches(&batches, true)?;
         entries.sort_by(|a, b| {
@@ -2587,11 +2594,22 @@ mod tests {
         assert_eq!(recent[1].tags, vec!["#life"]);
 
         let similar = db
-            .get_similar_entries(vec![0.0, 1.0, 0.0, 0.0], 1)
+            .get_similar_entries(vec![0.0, 1.0, 0.0, 0.0], 1, None)
             .await
             .unwrap();
         assert_eq!(similar.len(), 1);
         assert_eq!(similar[0].0.date, "2024-01-02");
+
+        let filtered = db
+            .get_similar_entries(
+                vec![0.0, 1.0, 0.0, 0.0],
+                1,
+                Some(("2024-01-01".into(), "2024-01-01".into())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0.date, "2024-01-01");
 
         let taxonomy = taxonomy_tags(&db).await;
         assert!(taxonomy.contains("#life"));

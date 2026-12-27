@@ -4,11 +4,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use chrono::Local;
+use futures::future::join_all;
+
 use crate::{
+    agent_runtime::{
+        AgentState, Budgets, Coverage, EvidenceCandidate, EvidenceItem, TerminationReason,
+        ToolCall, ToolOutcome,
+    },
     ai,
     baml_client::{
-        async_client::B,
-        types::{SearchOptions as BamlSearchOptions, SearchToolCall, SearchToolType},
+        async_client::{BamlAsyncClient, B},
+        types::{SearchOptions as BamlSearchOptions, Union2ContinueGatheringOrFinishGathering},
     },
     db::Db,
     models::{
@@ -18,164 +25,14 @@ use crate::{
     },
 };
 
-const MAX_AGENT_ITERATIONS: i64 = 5;
-const RECENT_PRESEED_COUNT: usize = 4;
 const DEFAULT_LIMIT: usize = 5;
 const MAX_CONTEXT_CHARS: usize = 48_000;
-
-#[derive(Debug, Clone)]
-enum ContextItem {
-    Entry {
-        entry: Entry,
-        distance: Option<f64>,
-        source: String,
-    },
-    LogEvent {
-        event: LogEvent,
-        source: String,
-    },
-}
 
 #[derive(Debug, Clone)]
 struct Personality {
     title: String,
     description: String,
     prompt: String,
-}
-
-#[derive(Debug, Default)]
-struct AgentSearchState {
-    items: HashMap<String, ContextItem>,
-    ordered_keys: Vec<String>,
-    search_trace: Vec<SearchIteration>,
-}
-
-impl AgentSearchState {
-    fn key(item: &ContextItem) -> String {
-        match item {
-            ContextItem::Entry { entry, .. } if !entry.entry_id.is_empty() => {
-                format!("entry:{}:{}", entry.entry_type, entry.entry_id)
-            }
-            ContextItem::Entry { entry, .. } => {
-                format!("entry:{}:{}:{}", entry.entry_type, entry.date, entry.title)
-            }
-            ContextItem::LogEvent { event, .. } => format!("log_event:{}", event.log_event_id),
-        }
-    }
-
-    fn add_item(&mut self, item: ContextItem) -> bool {
-        let key = Self::key(&item);
-        if self.items.contains_key(&key) {
-            return false;
-        }
-        self.ordered_keys.push(key.clone());
-        self.items.insert(key, item);
-        true
-    }
-
-    fn add_items<I>(&mut self, items: I) -> usize
-    where
-        I: IntoIterator<Item = ContextItem>,
-    {
-        items.into_iter().filter(|item| self.add_item(item.clone())).count()
-    }
-
-    fn record_iteration(
-        &mut self,
-        iteration: i32,
-        tool: impl Into<String>,
-        reasoning: impl Into<String>,
-        query: Option<String>,
-        results_count: i32,
-        new_entries_added: i32,
-    ) -> SearchIteration {
-        let step = SearchIteration {
-            iteration,
-            tool: tool.into(),
-            reasoning: reasoning.into(),
-            query,
-            results_count,
-            new_entries_added,
-        };
-        self.search_trace.push(step.clone());
-        step
-    }
-
-    fn context_entries(&self) -> Vec<MessageContextEntry> {
-        self.ordered_keys
-            .iter()
-            .filter_map(|key| match self.items.get(key) {
-                Some(ContextItem::Entry {
-                    entry,
-                    distance,
-                    source,
-                }) => Some(entry_to_context(entry, *distance, source)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn context_logs(&self) -> Vec<MessageContextLogEvent> {
-        self.ordered_keys
-            .iter()
-            .filter_map(|key| match self.items.get(key) {
-                Some(ContextItem::LogEvent { event, source }) => {
-                    Some(log_event_to_context(event, source))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn context_string(&self) -> String {
-        let mut rendered = Vec::new();
-        let mut total = 0usize;
-
-        for (idx, key) in self.ordered_keys.iter().enumerate() {
-            let Some(item) = self.items.get(key) else {
-                continue;
-            };
-            let block = match item {
-                ContextItem::Entry {
-                    entry,
-                    distance,
-                    source,
-                } => format!(
-                    "<JOURNAL_ENTRY index=\"{}\" id=\"{}\" date=\"{}\" title=\"{}\" type=\"{}\" source=\"{}\" distance=\"{}\">\nTags: {}\n{}\n</JOURNAL_ENTRY>",
-                    idx + 1,
-                    entry.entry_id,
-                    entry.date,
-                    entry.title,
-                    entry.entry_type,
-                    source,
-                    distance.map(|d| d.to_string()).unwrap_or_default(),
-                    entry.tags.join(", "),
-                    entry.text
-                ),
-                ContextItem::LogEvent { event, source } => format!(
-                    "<LOG_EVENT index=\"{}\" id=\"{}\" datetime=\"{}\" source=\"{}\">\nTags: {}\n{}\n</LOG_EVENT>",
-                    idx + 1,
-                    event.log_event_id,
-                    event.datetime,
-                    source,
-                    event.tags.join(", "),
-                    event.text
-                ),
-            };
-            total += block.len();
-            if total > MAX_CONTEXT_CHARS {
-                rendered.push("<TRUNCATED>Additional retrieved context omitted to stay within context limits.</TRUNCATED>".to_string());
-                break;
-            }
-            rendered.push(block);
-        }
-
-        rendered.join("\n\n")
-    }
-
-    fn trace_string(&self) -> String {
-        trace_to_string(&self.search_trace)
-    }
 }
 
 fn custom_instructions_path() -> Option<PathBuf> {
@@ -296,7 +153,7 @@ fn load_personality_file(path: &Path) -> Option<Personality> {
     })
 }
 
-async fn classify_personality(query: &str) -> Option<Personality> {
+async fn classify_personality(query: &str, client: &BamlAsyncClient) -> Option<Personality> {
     let personalities = load_personalities();
     if personalities.is_empty() {
         return None;
@@ -308,7 +165,7 @@ async fn classify_personality(query: &str) -> Option<Personality> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    let selected = B
+    let selected = client
         .PersonalityClassifier
         .call(query, options.as_str())
         .await
@@ -342,7 +199,10 @@ fn moonshot_client_registry(req: &ChatRequest) -> Result<baml::ClientRegistry, S
         "ZenfrogMoonshot",
         "openai-generic",
         HashMap::from([
-            ("base_url".to_string(), serde_json::json!("https://api.moonshot.ai/v1")),
+            (
+                "base_url".to_string(),
+                serde_json::json!("https://api.moonshot.ai/v1"),
+            ),
             ("model".to_string(), serde_json::json!(req.model.trim())),
             ("api_key".to_string(), serde_json::json!(api_key)),
         ]),
@@ -360,8 +220,8 @@ fn openrouter_client_registry(req: &ChatRequest) -> Result<baml::ClientRegistry,
         .map_err(|_| "OPENROUTER_API_KEY is required for OpenRouter models".to_string())?;
     let app_url = std::env::var("ZENFROG_OPENROUTER_APP_URL")
         .unwrap_or_else(|_| "https://zenfrog.local".to_string());
-    let app_title = std::env::var("ZENFROG_OPENROUTER_APP_TITLE")
-        .unwrap_or_else(|_| "Zenfrog".to_string());
+    let app_title =
+        std::env::var("ZENFROG_OPENROUTER_APP_TITLE").unwrap_or_else(|_| "Zenfrog".to_string());
     let app_categories = std::env::var("ZENFROG_OPENROUTER_APP_CATEGORIES")
         .unwrap_or_else(|_| "personal-agent,writing-assistant".to_string());
 
@@ -384,6 +244,20 @@ fn openrouter_client_registry(req: &ChatRequest) -> Result<baml::ClientRegistry,
     );
     registry.set_primary_client("ZenfrogOpenRouter");
     Ok(registry)
+}
+
+fn request_baml_client(req: &ChatRequest) -> Result<BamlAsyncClient, String> {
+    if is_openrouter_request(req) {
+        let registry = openrouter_client_registry(req)?;
+        Ok(B.with_client_registry(&registry))
+    } else if is_moonshot_request(req) {
+        let registry = moonshot_client_registry(req)?;
+        Ok(B.with_client_registry(&registry))
+    } else if let Some(client) = selected_client(req) {
+        Ok(B.with_client(client))
+    } else {
+        Ok(B.clone())
+    }
 }
 
 fn format_message_values(values: &[serde_json::Value]) -> Vec<String> {
@@ -497,6 +371,8 @@ async fn load_chat_history(db: &Db, req: &ChatRequest) -> Result<Vec<Message>, S
 async fn initial_context(
     db: &Db,
     req: &ChatRequest,
+    client: &BamlAsyncClient,
+    current_date: &str,
 ) -> Result<(Vec<MessageContextEntry>, Vec<SearchIteration>), String> {
     let mut context = Vec::new();
     let mut trace = Vec::new();
@@ -527,9 +403,9 @@ async fn initial_context(
         }
     }
 
-    let search_mode = B
+    let search_mode = client
         .IntentClassifier
-        .call(req.query.as_str())
+        .call(req.query.as_str(), current_date)
         .await
         .unwrap_or(BamlSearchOptions::RECENT);
 
@@ -539,7 +415,7 @@ async fn initial_context(
             match ai::embed_text(&req.query).await {
                 Ok(embedding) => {
                     let results = db
-                        .get_similar_entries(embedding, limit)
+                        .get_similar_entries(embedding, limit, None)
                         .await
                         .map_err(|err| err.to_string())?;
                     for (entry, distance) in &results {
@@ -639,62 +515,32 @@ pub async fn generate_thread_title(messages: &[Message]) -> Result<String, Strin
 }
 
 pub async fn direct_chat(db: &Db, req: ChatRequest) -> Result<ChatResponse, String> {
+    let current_date = Local::now().date_naive().to_string();
+    let client = request_baml_client(&req)?;
     let history = load_chat_history(db, &req).await?;
     let mut messages = format_messages(&history, req.message_history.as_deref());
     messages.push_str(&format!("\n\n[USER]: <QUERY>{}</QUERY>", req.query));
 
-    let (context_entries, trace) = initial_context(db, &req).await?;
+    let (context_entries, trace) = initial_context(db, &req, &client, &current_date).await?;
     let entries = format_entries(&context_entries);
     let custom_instructions = load_custom_instructions();
-    let personality = classify_personality(&req.query).await;
+    let personality = classify_personality(&req.query, &client).await;
     let personality_prompt = personality
         .as_ref()
         .map(|p| p.prompt.as_str())
         .unwrap_or_default();
 
-    let response = if is_openrouter_request(&req) {
-        let registry = openrouter_client_registry(&req)?;
-        B.DirectChat
-            .with_client_registry(&registry)
-            .call(
-                messages.as_str(),
-                entries.as_str(),
-                custom_instructions.as_str(),
-                personality_prompt,
-            )
-            .await
-    } else if is_moonshot_request(&req) {
-        let registry = moonshot_client_registry(&req)?;
-        B.DirectChat
-            .with_client_registry(&registry)
-            .call(
-                messages.as_str(),
-                entries.as_str(),
-                custom_instructions.as_str(),
-                personality_prompt,
-            )
-            .await
-    } else if let Some(client) = selected_client(&req) {
-        B.DirectChat
-            .with_client(client)
-            .call(
-                messages.as_str(),
-                entries.as_str(),
-                custom_instructions.as_str(),
-                personality_prompt,
-            )
-            .await
-    } else {
-        B.DirectChat
-            .call(
-                messages.as_str(),
-                entries.as_str(),
-                custom_instructions.as_str(),
-                personality_prompt,
-            )
-            .await
-    }
-    .map_err(|err| err.to_string())?;
+    let response = client
+        .DirectChat
+        .call(
+            messages.as_str(),
+            entries.as_str(),
+            custom_instructions.as_str(),
+            personality_prompt,
+            current_date.as_str(),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
 
     Ok(ChatResponse {
         response,
@@ -728,131 +574,193 @@ fn trace_to_string(trace: &[SearchIteration]) -> String {
         .join("\n")
 }
 
-fn tool_name(call: &SearchToolCall) -> String {
-    call.tool.to_string()
+fn evidence_context(state: &AgentState) -> String {
+    let mut rendered = Vec::new();
+    let mut total = 0;
+    for evidence in state.evidence.ranked_round_robin() {
+        let sources = evidence
+            .sources
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        let needs = evidence
+            .need_ids
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        let block = match &evidence.item {
+            EvidenceItem::Entry(entry) => format!(
+                "<JOURNAL_ENTRY evidence_id=\"{}\" id=\"{}\" date=\"{}\" title=\"{}\" type=\"{}\" sources=\"{}\" needs=\"{}\" distance=\"{}\" score=\"{}\">\nTags: {}\n{}\n</JOURNAL_ENTRY>",
+                evidence.id, entry.entry_id, entry.date, entry.title, entry.entry_type, sources, needs,
+                evidence.distance.map(|d| d.to_string()).unwrap_or_default(), evidence.score,
+                entry.tags.join(", "), entry.text
+            ),
+            EvidenceItem::Log(event) => format!(
+                "<LOG_EVENT evidence_id=\"{}\" id=\"{}\" datetime=\"{}\" sources=\"{}\" needs=\"{}\" score=\"{}\">\nTags: {}\n{}\n</LOG_EVENT>",
+                evidence.id, event.log_event_id, event.datetime, sources, needs, evidence.score,
+                event.tags.join(", "), event.text
+            ),
+        };
+        if total + block.len() > MAX_CONTEXT_CHARS {
+            rendered.push("<TRUNCATED>Lower-ranked evidence omitted.</TRUNCATED>".to_string());
+            break;
+        }
+        total += block.len();
+        rendered.push(block);
+    }
+    rendered.join("\n\n")
 }
 
-async fn execute_agent_tool(
-    db: &Db,
-    req: &ChatRequest,
-    call: &SearchToolCall,
-) -> Result<Vec<ContextItem>, String> {
-    let limit = call
-        .limit
-        .unwrap_or(req.top_k.unwrap_or(DEFAULT_LIMIT as i32) as i64)
-        .max(1) as usize;
+fn evidence_review_summary(state: &AgentState) -> String {
+    state
+        .evidence
+        .ranked_round_robin()
+        .into_iter()
+        .take(24)
+        .map(|evidence| {
+            let (kind, date, text) = match &evidence.item {
+                EvidenceItem::Entry(entry) => ("entry", entry.date.as_str(), entry.text.as_str()),
+                EvidenceItem::Log(event) => ("log", event.datetime.as_str(), event.text.as_str()),
+            };
+            let excerpt = text.chars().take(500).collect::<String>();
+            format!(
+                "{} kind={} date={} needs={} sources={} score={:.5}\n{}",
+                evidence.id,
+                kind,
+                date,
+                evidence
+                    .need_ids
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(","),
+                evidence
+                    .sources
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(","),
+                evidence.score,
+                excerpt,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 
-    match call.tool {
-        SearchToolType::VECTOR_SEARCH => {
-            let query = call.query.as_deref().unwrap_or(req.query.as_str());
-            let embedding = ai::embed_text(query).await?;
-            let results = db
-                .get_similar_entries(embedding, limit)
-                .await
-                .map_err(|err| err.to_string())?;
-            Ok(results
-                .into_iter()
-                .map(|(entry, distance)| ContextItem::Entry {
-                    entry,
-                    distance: Some(distance),
-                    source: "vector_search".to_string(),
-                })
-                .collect())
+fn evidence_metadata(
+    state: &AgentState,
+) -> (Vec<MessageContextEntry>, Vec<MessageContextLogEvent>) {
+    let mut entries = Vec::new();
+    let mut logs = Vec::new();
+    for evidence in state.evidence.ranked_round_robin() {
+        let source = evidence
+            .sources
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(",");
+        match &evidence.item {
+            EvidenceItem::Entry(entry) => {
+                entries.push(entry_to_context(entry, evidence.distance, &source))
+            }
+            EvidenceItem::Log(event) => logs.push(log_event_to_context(event, &source)),
         }
-        SearchToolType::RECENT_ENTRIES => {
-            let entries = db
-                .get_recent_entries(limit)
+    }
+    (entries, logs)
+}
+
+async fn execute_agent_tool(db: &Db, call: ToolCall) -> ToolOutcome {
+    let result: Result<Vec<EvidenceCandidate>, String> = async {
+        let candidates = match &call {
+            ToolCall::Vector {
+                query,
+                date_range,
+                limit,
+                ..
+            } => {
+                let embedding = ai::embed_text(query).await?;
+                db.get_similar_entries(embedding, *limit, date_range.clone())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|(entry, distance)| EvidenceCandidate {
+                        item: EvidenceItem::Entry(entry),
+                        distance: Some(distance),
+                    })
+                    .collect()
+            }
+            ToolCall::RecentEntries { limit, .. } => db
+                .get_recent_entries(*limit)
                 .await
-                .map_err(|err| err.to_string())?;
-            Ok(entries
+                .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|entry| ContextItem::Entry {
-                    entry,
+                .map(|entry| EvidenceCandidate {
+                    item: EvidenceItem::Entry(entry),
                     distance: None,
-                    source: "recent_entries".to_string(),
                 })
-                .collect())
-        }
-        SearchToolType::DATE_RANGE_SEARCH => {
-            let start = call
-                .start_date
-                .clone()
-                .ok_or_else(|| "DATE_RANGE_SEARCH missing start_date".to_string())?;
-            let end = call
-                .end_date
-                .clone()
-                .ok_or_else(|| "DATE_RANGE_SEARCH missing end_date".to_string())?;
-            let entries = db
-                .get_entries_by_date_range(start, end, Some(limit))
+                .collect(),
+            ToolCall::DateRange {
+                start, end, limit, ..
+            } => db
+                .get_entries_by_date_range(start.clone(), end.clone(), Some(*limit))
                 .await
-                .map_err(|err| err.to_string())?;
-            Ok(entries
+                .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|entry| ContextItem::Entry {
-                    entry,
+                .map(|entry| EvidenceCandidate {
+                    item: EvidenceItem::Entry(entry),
                     distance: None,
-                    source: "date_range_search".to_string(),
                 })
-                .collect())
-        }
-        SearchToolType::RECENT_LOGS => {
-            let events = db
-                .get_recent_log_events(limit)
+                .collect(),
+            ToolCall::RecentLogs { limit, .. } => db
+                .get_recent_log_events(*limit)
                 .await
-                .map_err(|err| err.to_string())?;
-            Ok(events
+                .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|event| ContextItem::LogEvent {
-                    event,
-                    source: "recent_logs".to_string(),
+                .map(|event| EvidenceCandidate {
+                    item: EvidenceItem::Log(event),
+                    distance: None,
                 })
-                .collect())
-        }
-        SearchToolType::LOG_DATE_RANGE_SEARCH => {
-            let start = call
-                .start_date
-                .clone()
-                .ok_or_else(|| "LOG_DATE_RANGE_SEARCH missing start_date".to_string())?;
-            let end = call
-                .end_date
-                .clone()
-                .ok_or_else(|| "LOG_DATE_RANGE_SEARCH missing end_date".to_string())?;
-            let events = db
-                .get_log_events_by_date_range(start, end, Some(limit), None)
+                .collect(),
+            ToolCall::LogDateRange {
+                start, end, limit, ..
+            } => db
+                .get_log_events_by_date_range(start.clone(), end.clone(), Some(*limit), None)
                 .await
-                .map_err(|err| err.to_string())?;
-            Ok(events
+                .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|event| ContextItem::LogEvent {
-                    event,
-                    source: "log_date_range_search".to_string(),
+                .map(|event| EvidenceCandidate {
+                    item: EvidenceItem::Log(event),
+                    distance: None,
                 })
-                .collect())
-        }
-        SearchToolType::LOG_TAG_SEARCH => {
-            let tag = call
-                .tag
-                .clone()
-                .ok_or_else(|| "LOG_TAG_SEARCH missing tag".to_string())?;
-            let events = db
-                .get_log_events_by_tags(vec![tag], Some(limit))
+                .collect(),
+            ToolCall::LogTag { tag, limit, .. } => db
+                .get_log_events_by_tags(vec![tag.clone()], Some(*limit))
                 .await
-                .map_err(|err| err.to_string())?;
-            Ok(events
+                .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|event| ContextItem::LogEvent {
-                    event,
-                    source: "log_tag_search".to_string(),
+                .map(|event| EvidenceCandidate {
+                    item: EvidenceItem::Log(event),
+                    distance: None,
                 })
-                .collect())
-        }
-        SearchToolType::LOG_TAG_DRILLDOWN => {
-            eprintln!(
-                "[llm] LOG_TAG_DRILLDOWN requested but is not implemented yet; returning no context"
-            );
-            Ok(vec![])
-        }
-        SearchToolType::DONE => Ok(vec![]),
+                .collect(),
+        };
+        Ok(candidates)
+    }
+    .await;
+    match result {
+        Ok(results) => ToolOutcome {
+            call,
+            results,
+            error: None,
+        },
+        Err(error) => ToolOutcome {
+            call,
+            results: vec![],
+            error: Some(error),
+        },
     }
 }
 
@@ -860,147 +768,126 @@ pub async fn agent_chat<F>(mut emit: F, db: &Db, req: ChatRequest) -> Result<Cha
 where
     F: FnMut(SearchIteration) -> Result<(), String>,
 {
-    let mut state = AgentSearchState::default();
+    let current_date = Local::now().date_naive().to_string();
+    let client = request_baml_client(&req)?;
+    let mut budgets = Budgets::default();
+    budgets.per_call_limit = req.top_k.unwrap_or(DEFAULT_LIMIT as i32).clamp(1, 10) as usize;
 
-    let recent_entries = db
-        .get_recent_entries(RECENT_PRESEED_COUNT)
+    let plan = client
+        .AgentPlanner
+        .call(
+            req.query.as_str(),
+            current_date.as_str(),
+            budgets.max_batch as i64,
+            budgets.per_call_limit as i64,
+        )
         .await
         .map_err(|err| err.to_string())?;
-    let new_count = state.add_items(recent_entries.into_iter().map(|entry| ContextItem::Entry {
-        entry,
-        distance: None,
-        source: "recent_entries_preseed".to_string(),
-    }));
-    let step = state.record_iteration(
-        0,
-        "RECENT_ENTRIES_PRESEED",
-        "Always include recent entries for temporal context.",
-        None,
-        new_count as i32,
-        new_count as i32,
-    );
-    emit(step)?;
+    let mut seen_needs = std::collections::HashSet::new();
+    let needs = plan
+        .needs
+        .into_iter()
+        .filter(|need| {
+            !need.id.trim().is_empty()
+                && !need.question.trim().is_empty()
+                && seen_needs.insert(need.id.clone())
+        })
+        .map(|need| (need.id, need.question))
+        .collect::<Vec<_>>();
+    if needs.is_empty() {
+        return Err("agent planner returned no valid information needs".to_string());
+    }
+    let mut state = AgentState::new(needs, budgets);
+    let mut batch = state.validate_batch(plan.calls.into_iter().map(ToolCall::from_baml).collect());
+    if batch.is_empty() {
+        state.termination = Some(TerminationReason::NoValidCalls);
+    }
 
-    for iteration in 1..=MAX_AGENT_ITERATIONS {
-        let call = B
-            .AgentToolSelector
-            .call(
-                req.query.as_str(),
-                state.context_string().as_str(),
-                state.trace_string().as_str(),
-                iteration,
-                MAX_AGENT_ITERATIONS,
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-
-        if matches!(call.tool, SearchToolType::DONE) {
-            let step = state.record_iteration(
-                iteration as i32,
-                tool_name(&call),
-                call.reasoning,
-                None,
-                0,
-                0,
-            );
+    while state.termination.is_none() {
+        // join_all preserves input order, so state and frontend events remain deterministic.
+        let outcomes = join_all(
+            std::mem::take(&mut batch)
+                .into_iter()
+                .map(|call| execute_agent_tool(db, call)),
+        )
+        .await;
+        for step in state.apply_batch(outcomes) {
             emit(step)?;
+        }
+        if state.termination.is_some() {
             break;
         }
 
-        let query_for_trace = call.query.clone().or_else(|| {
-            call.tag.clone().or_else(|| match (&call.start_date, &call.end_date) {
-                (Some(start), Some(end)) => Some(format!("{start}..{end}")),
-                _ => None,
-            })
-        });
-
-        let results = match execute_agent_tool(db, &req, &call).await {
-            Ok(results) => results,
-            Err(err) => {
-                eprintln!("[llm] agent tool {} failed: {err}", tool_name(&call));
-                vec![]
-            }
-        };
-        let results_count = results.len();
-        let new_count = state.add_items(results);
-        let step = state.record_iteration(
-            iteration as i32,
-            tool_name(&call),
-            call.reasoning,
-            query_for_trace,
-            results_count as i32,
-            new_count as i32,
+        let evidence_summary = evidence_review_summary(&state);
+        let review = client
+            .AgentReviewer
+            .call(
+                req.query.as_str(),
+                current_date.as_str(),
+                state.needs_summary().as_str(),
+                evidence_summary.as_str(),
+                state.attempts_summary().as_str(),
+                state.source_summary().as_str(),
+                state.budgets.max_batch as i64,
+                state.budgets.per_call_limit as i64,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+        state.update_coverage(
+            review
+                .coverage
+                .into_iter()
+                .map(|item| (item.need_id, Coverage::from(item.coverage), item.rationale))
+                .collect(),
         );
-        emit(step)?;
+        match review.decision {
+            Union2ContinueGatheringOrFinishGathering::FinishGathering(done) => {
+                state.termination = Some(TerminationReason::ModelFinish(done.reason));
+            }
+            Union2ContinueGatheringOrFinishGathering::ContinueGathering(next) => {
+                batch =
+                    state.validate_batch(next.calls.into_iter().map(ToolCall::from_baml).collect());
+                if batch.is_empty() {
+                    state.termination = Some(TerminationReason::NoValidCalls);
+                }
+            }
+        }
     }
 
     let history = load_chat_history(db, &req).await?;
     let mut messages = format_messages(&history, req.message_history.as_deref());
     messages.push_str(&format!("\n\n[USER]: <QUERY>{}</QUERY>", req.query));
-
-    let accumulated = state.context_string();
-    let search_trace = state.trace_string();
+    let evidence = evidence_context(&state);
+    let trace = trace_to_string(&state.trace);
+    let coverage = state.coverage_summary();
+    let termination = state
+        .termination
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "gathering completed".to_string());
     let custom_instructions = load_custom_instructions();
-    let personality = classify_personality(&req.query).await;
+    let personality = classify_personality(&req.query, &client).await;
     let personality_prompt = personality
         .as_ref()
         .map(|p| p.prompt.as_str())
         .unwrap_or_default();
+    let response = client
+        .AgentSynthesizer
+        .call(
+            req.query.as_str(),
+            messages.as_str(),
+            evidence.as_str(),
+            coverage.as_str(),
+            termination.as_str(),
+            trace.as_str(),
+            custom_instructions.as_str(),
+            personality_prompt,
+            current_date.as_str(),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
 
-    let response = if is_openrouter_request(&req) {
-        let registry = openrouter_client_registry(&req)?;
-        B.AgentSynthesizer
-            .with_client_registry(&registry)
-            .call(
-                req.query.as_str(),
-                messages.as_str(),
-                accumulated.as_str(),
-                search_trace.as_str(),
-                custom_instructions.as_str(),
-                personality_prompt,
-            )
-            .await
-    } else if is_moonshot_request(&req) {
-        let registry = moonshot_client_registry(&req)?;
-        B.AgentSynthesizer
-            .with_client_registry(&registry)
-            .call(
-                req.query.as_str(),
-                messages.as_str(),
-                accumulated.as_str(),
-                search_trace.as_str(),
-                custom_instructions.as_str(),
-                personality_prompt,
-            )
-            .await
-    } else if let Some(client) = selected_client(&req) {
-        B.AgentSynthesizer
-            .with_client(client)
-            .call(
-                req.query.as_str(),
-                messages.as_str(),
-                accumulated.as_str(),
-                search_trace.as_str(),
-                custom_instructions.as_str(),
-                personality_prompt,
-            )
-            .await
-    } else {
-        B.AgentSynthesizer
-            .call(
-                req.query.as_str(),
-                messages.as_str(),
-                accumulated.as_str(),
-                search_trace.as_str(),
-                custom_instructions.as_str(),
-                personality_prompt,
-            )
-            .await
-    }
-    .map_err(|err| err.to_string())?;
-
-    let context_entries = state.context_entries();
-    let context_logs = state.context_logs();
+    let (context_entries, context_logs) = evidence_metadata(&state);
     Ok(ChatResponse {
         response,
         docs: docs_from_context(&context_entries),
@@ -1010,7 +897,7 @@ where
             personality.as_ref(),
             context_entries,
             context_logs,
-            state.search_trace,
+            state.trace,
         )),
     })
 }

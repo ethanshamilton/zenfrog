@@ -62,7 +62,7 @@
 
 .thread-info {
   color: #666;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-family: inherit;
   font-size: 0.75rem;
 }
 
@@ -100,7 +100,7 @@
   flex-direction: column;
   justify-content: flex-end;
   gap: 0.3rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-family: inherit;
   font-size: 0.85rem;
 }
 
@@ -258,6 +258,18 @@
   padding-left: 1ch;
   border-left: 2px solid #666;
   color: #bbb;
+}
+
+.message-content table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.message-content th,
+.message-content td {
+  padding: 0.35rem 0.6rem;
+  border: 1px solid #444;
+  text-align: left;
 }
 
 .message-content code,
@@ -456,7 +468,7 @@
   border-left: 2px solid #ae5d00;
   border-radius: 4px;
   background: #050505;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-family: inherit;
   font-size: 0.85rem;
 }
 
@@ -513,7 +525,7 @@
 }
 
 .iteration-card {
-  font-family: system-ui, Avenir, Helvetica, Arial, sans-serif;
+  font-family: inherit;
   font-size: 0.8rem;
 }
 

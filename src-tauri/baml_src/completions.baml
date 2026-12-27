@@ -6,12 +6,14 @@ enum SearchOptions {
   RECENT
 }
 
-function IntentClassifier(query: string) -> SearchOptions {
+function IntentClassifier(query: string, current_date: string) -> SearchOptions {
   client "openai/gpt-5-mini"
   prompt #"
     <INSTRUCTIONS>
-    Determine which search method will be best for the following query:
+    Determine which search method will be best for the following query.
+    CURRENT_DATE is the machine-local date in YYYY-MM-DD. Interpret relative periods against it; do not assume journal entries exist through that date.
     </INSTRUCTIONS>
+    <CURRENT_DATE>{{current_date}}</CURRENT_DATE>
     <QUERY>
     {{query}}
     </QUERY>
@@ -74,10 +76,11 @@ function GenerateThreadTitle(messages: string) -> string {
 
 // DIRECT CHAT
 
-function DirectChat(messages: string, entries: string, custom_instructions: string, personality_prompt: string) -> string {
+function DirectChat(messages: string, entries: string, custom_instructions: string, personality_prompt: string, current_date: string) -> string {
     client "openai/gpt-5"
     prompt #"
         <INSTRUCTIONS>
+        CURRENT_DATE is the machine-local date in YYYY-MM-DD. Resolve relative periods against it, while describing recency only as supported by the supplied entries.
         {% if personality_prompt %}
         {{personality_prompt}}
         {% else %}
@@ -87,6 +90,7 @@ function DirectChat(messages: string, entries: string, custom_instructions: stri
         Additional custom instructions from CUSTOM_INSTRUCTIONS.md:
         {{custom_instructions}}
         </INSTRUCTIONS>
+        <CURRENT_DATE>{{current_date}}</CURRENT_DATE>
         <RELEVANT_ENTRIES>
         {{entries}}
         </RELEVANT_ENTRIES>
@@ -101,130 +105,177 @@ function DirectChat(messages: string, entries: string, custom_instructions: stri
 
 // AGENTIC SEARCH LOOP
 
-enum SearchToolType {
-  VECTOR_SEARCH @description("Semantic search over long-form journal entries using embeddings. Best for topical, emotional, conceptual, or fuzzy queries.")
-  RECENT_ENTRIES @description("Retrieve recent long-form journal entries. Best for reflective journal context about what has been happening lately.")
-  DATE_RANGE_SEARCH @description("Retrieve long-form journal entries between explicit dates. Best for months, years, named periods, or user-specified date windows.")
-  RECENT_LOGS @description("Retrieve recent lightweight log events. Best for quick timeline questions, recent activities, and terse logged facts.")
-  LOG_DATE_RANGE_SEARCH @description("Retrieve lightweight log events between explicit dates or datetimes.")
-  LOG_TAG_SEARCH @description("Retrieve lightweight log events matching a specific exact tag.")
-  LOG_TAG_DRILLDOWN @description("Stub for hierarchical log tag exploration. Use when tag-based log retrieval seems appropriate but the exact tag is unclear.")
-  DONE @description("Stop searching because enough relevant context has been gathered or no available search would help.")
+enum NeedCoverage {
+  UNSEARCHED
+  UNSUPPORTED
+  PARTIAL
+  SUPPORTED
+  CONFLICTED
+  UNAVAILABLE
 }
 
-class SearchToolCall {
-  tool SearchToolType @description("The retrieval tool to call next")
-  reasoning string @description("Explain why this tool is needed and what you hope to find")
-  query string? @description("Search query for VECTOR_SEARCH")
-  start_date string? @description("Start date for DATE_RANGE_SEARCH or LOG_DATE_RANGE_SEARCH. Use YYYY-MM-DD or RFC3339 when available.")
-  end_date string? @description("End date for DATE_RANGE_SEARCH or LOG_DATE_RANGE_SEARCH. Use YYYY-MM-DD or RFC3339 when available.")
-  tag string? @description("Exact tag for LOG_TAG_SEARCH, or candidate/parent tag for LOG_TAG_DRILLDOWN")
-  limit int? @description("Optional limit on number of results")
+class InformationNeed {
+  id string @description("Short stable identifier unique within this plan")
+  question string @description("One atomic fact or topic needed to answer the user")
 }
 
-function AgentToolSelector(
-  user_query: string,
-  accumulated_context: string,
-  search_trace: string,
-  iteration: int,
-  max_iterations: int
-) -> SearchToolCall {
+class SearchDateRange {
+  start_date string
+  end_date string
+}
+
+class VectorSearchCall {
+  tool "VECTOR_SEARCH"
+  need_id string
+  query string @description("One atomic semantic query for exactly one information need")
+  date_range SearchDateRange?
+  limit int
+  reasoning string
+}
+
+class RecentEntriesCall {
+  tool "RECENT_ENTRIES"
+  need_id string
+  limit int
+  reasoning string
+}
+
+class DateRangeSearchCall {
+  tool "DATE_RANGE_SEARCH"
+  need_id string
+  start_date string
+  end_date string
+  limit int
+  reasoning string
+}
+
+class RecentLogsCall {
+  tool "RECENT_LOGS"
+  need_id string
+  limit int
+  reasoning string
+}
+
+class LogDateRangeSearchCall {
+  tool "LOG_DATE_RANGE_SEARCH"
+  need_id string
+  start_date string
+  end_date string
+  limit int
+  reasoning string
+}
+
+class LogTagSearchCall {
+  tool "LOG_TAG_SEARCH"
+  need_id string
+  tag string @description("An exact known tag; do not guess or discover tags")
+  limit int
+  reasoning string
+}
+
+class AgentPlan {
+  needs InformationNeed[] @description("Atomic, non-overlapping information needs")
+  calls (VectorSearchCall | RecentEntriesCall | DateRangeSearchCall | RecentLogsCall | LogDateRangeSearchCall | LogTagSearchCall)[] @description("A bounded batch; each call addresses exactly one need")
+}
+
+class NeedAssessment {
+  need_id string
+  coverage NeedCoverage
+  rationale string
+}
+
+class ContinueGathering {
+  calls (VectorSearchCall | RecentEntriesCall | DateRangeSearchCall | RecentLogsCall | LogDateRangeSearchCall | LogTagSearchCall)[]
+  reason string
+}
+
+class FinishGathering {
+  reason string
+}
+
+class AgentReview {
+  coverage NeedAssessment[]
+  decision ContinueGathering | FinishGathering
+}
+
+function AgentPlanner(user_query: string, current_date: string, max_calls: int, per_call_limit: int) -> AgentPlan {
   client "openai/gpt-5-mini"
   prompt #"
     <INSTRUCTIONS>
-    You are an intelligent search agent for a personal journal database. Your task is to select the best search tool to gather relevant journal entries for answering the user's query.
-
-    Available tools:
-    - VECTOR_SEARCH: Semantic search using embeddings over long-form journal entries. Best for finding entries about specific topics, emotions, or concepts. Requires a search query.
-    - RECENT_ENTRIES: Get the most recent long-form journal entries. Best for reflective questions about "lately", "recently", or current state.
-    - DATE_RANGE_SEARCH: Retrieve long-form journal entries between dates. Best for explicit time windows, comparisons across periods, months, years, or phrases like "last summer". Requires start_date and end_date.
-    - RECENT_LOGS: Get the most recent lightweight log events. Best for quick timeline questions, recent activities, or terse logged facts.
-    - LOG_DATE_RANGE_SEARCH: Retrieve lightweight log events between dates/datetimes. Best when the user asks what was logged in a specific period. Requires start_date and end_date.
-    - LOG_TAG_SEARCH: Retrieve lightweight log events with an exact tag. Requires tag.
-    - LOG_TAG_DRILLDOWN: Currently a stub for hierarchical tag exploration. Use sparingly when exact tag-based log retrieval seems important but the exact tag is unclear. It does not retrieve logs by itself.
-    - DONE: Select this when you have gathered enough context to answer the user's query, or if no more searches would be helpful.
-
-    Source distinctions:
-    - Journal entries are long-form reflective writing.
-    - Log events are short timestamped records. Prefer log tools when the user says "logs", "logged", "events", "quick notes", "timeline", or asks what they did at/around a time.
-    - For broad timeline/current-state questions, using both recent journal entries and recent logs can be helpful.
-
-    Consider:
-    - What information is still missing to fully answer the query?
-    - Have we already gathered enough context?
-    - Would a different search strategy find new relevant entries?
-    - IMPORTANT: Check the search trace to see what searches have already been performed. Do not repeat searches.
+    Decompose the request into the smallest useful set of atomic information needs, then plan the first retrieval batch.
+    Each VECTOR query must address exactly one need. Every call must reference an existing need_id.
+    Use at most {{max_calls}} calls and set every limit at or below {{per_call_limit}}.
+    Available sources are semantic/recent/date-range journal entries and recent/date-range/exact-known-tag logs.
+    Use RECENT_ENTRIES when the user asks for recent, latest, newest, or "lately" journal entries. Use RECENT_LOGS for the equivalent request about logs. Do not turn those open-ended recency requests into arbitrary date ranges or date-scoped VECTOR calls.
+    CURRENT_DATE is the machine-local date in YYYY-MM-DD. Resolve explicit or naturally bounded periods such as "last summer", "January", or "the past 30 days" into inclusive YYYY-MM-DD boundaries. Put those boundaries on VECTOR calls when semantic relevance is required; use DATE_RANGE_SEARCH for exhaustive chronological retrieval. Do not assume entries exist through CURRENT_DATE or describe evidence as recent unless its dates support that.
+    Source diversity is useful when relevant, but never mandatory. Do not invent a source merely for diversity.
+    Tag discovery and drilldown are unavailable. Use exact tag search only when the user supplied a known exact tag.
     </INSTRUCTIONS>
-
-    <USER_QUERY>
-    {{user_query}}
-    </USER_QUERY>
-
-    <SEARCH_TRACE>
-    {{search_trace}}
-    </SEARCH_TRACE>
-
-    <ACCUMULATED_CONTEXT>
-    {{accumulated_context}}
-    </ACCUMULATED_CONTEXT>
-
-    <ITERATION_INFO>
-    Current iteration: {{iteration}} of {{max_iterations}}
-    </ITERATION_INFO>
-
-    <OUTPUT_FORMAT>
-    {{ctx.output_format}}
-    </OUTPUT_FORMAT>
+    <CURRENT_DATE>{{current_date}}</CURRENT_DATE>
+    <USER_QUERY>{{user_query}}</USER_QUERY>
+    <OUTPUT_FORMAT>{{ctx.output_format}}</OUTPUT_FORMAT>
   "#
 }
 
-// Note: AgentSynthesizer uses default client but is overridden via ClientRegistry at runtime
-// based on the user's provider/model selection in the UI
+function AgentReviewer(
+  user_query: string,
+  current_date: string,
+  needs: string,
+  evidence_summary: string,
+  attempts: string,
+  source_summary: string,
+  max_calls: int,
+  per_call_limit: int
+) -> AgentReview {
+  client "openai/gpt-5-mini"
+  prompt #"
+    <INSTRUCTIONS>
+    Assess every listed information need from the evidence only. Then either finish or request one bounded retrieval batch.
+    Finish as soon as the available evidence is enough for an honest answer; using every source is not required.
+    Continue only for a concrete gap. Do not repeat an attempted call. Each VECTOR query must target one need.
+    Use RECENT_ENTRIES when the user asks for recent, latest, newest, or "lately" journal entries, and RECENT_LOGS for logs. Do not replace open-ended recency with an arbitrary date-scoped VECTOR call.
+    CURRENT_DATE is the machine-local date in YYYY-MM-DD. Resolve explicit or naturally bounded periods into inclusive YYYY-MM-DD boundaries on time-bounded VECTOR calls. Use DATE_RANGE_SEARCH instead when exhaustive chronological retrieval is needed. Do not assume evidence exists through CURRENT_DATE or overstate recency.
+    Use at most {{max_calls}} calls and set every limit at or below {{per_call_limit}}.
+    Source diversity is advisory. Tag discovery and drilldown are unavailable.
+    </INSTRUCTIONS>
+    <CURRENT_DATE>{{current_date}}</CURRENT_DATE>
+    <USER_QUERY>{{user_query}}</USER_QUERY>
+    <NEEDS>{{needs}}</NEEDS>
+    <EVIDENCE>{{evidence_summary}}</EVIDENCE>
+    <ATTEMPTS>{{attempts}}</ATTEMPTS>
+    <SOURCE_SUMMARY>{{source_summary}}</SOURCE_SUMMARY>
+    <OUTPUT_FORMAT>{{ctx.output_format}}</OUTPUT_FORMAT>
+  "#
+}
+
+// Every runtime BAML call is overridden with the request's selected provider/model.
 function AgentSynthesizer(
   user_query: string,
   chat_history: string,
-  accumulated_context: string,
+  structured_evidence: string,
+  coverage: string,
+  termination_reason: string,
   search_trace: string,
   custom_instructions: string,
-  personality_prompt: string
+  personality_prompt: string,
+  current_date: string
 ) -> string {
   client "openai/gpt-5"
   prompt #"
     <INSTRUCTIONS>
-    {% if personality_prompt %}
-    {{personality_prompt}}
-
-    Use the journal entries retrieved through multiple searches to inform your response.
-    {% else %}
-    Provide an empathetic and analytical response to the user based on the journal entries retrieved through multiple searches.
-    {% endif %}
-
-    The search trace shows how the agent gathered information to answer this query. Use all relevant context to provide a comprehensive, thoughtful response.
-
-    Be specific and reference actual content from the entries when relevant. If the entries don't contain enough information to fully answer the query, acknowledge this honestly.
-
-    Additional custom instructions from CUSTOM_INSTRUCTIONS.md:
-    {{custom_instructions}}
+    {% if personality_prompt %}{{personality_prompt}}{% else %}Provide an empathetic and analytical response to the user.{% endif %}
+    Answer from the ranked evidence. Cite concrete journal details naturally when useful.
+    CURRENT_DATE is the machine-local date in YYYY-MM-DD. Resolve relative periods against it, but describe recency only as supported by evidence dates.
+    If evidence is partial, conflicting, unavailable, or gathering ended due to a hard limit, say so honestly. Never imply unsupported certainty.
+    Additional custom instructions: {{custom_instructions}}
     </INSTRUCTIONS>
-
-    <SEARCH_TRACE>
-    {{search_trace}}
-    </SEARCH_TRACE>
-
-    <ACCUMULATED_JOURNAL_ENTRIES>
-    {{accumulated_context}}
-    </ACCUMULATED_JOURNAL_ENTRIES>
-
-    <CHAT_HISTORY>
-    {{chat_history}}
-    </CHAT_HISTORY>
-
-    <USER_QUERY>
-    {{user_query}}
-    </USER_QUERY>
-
-    <OUTPUT_FORMAT>
-    {{ctx.output_format}}
-    </OUTPUT_FORMAT>
+    <CURRENT_DATE>{{current_date}}</CURRENT_DATE>
+    <TERMINATION_REASON>{{termination_reason}}</TERMINATION_REASON>
+    <COVERAGE>{{coverage}}</COVERAGE>
+    <SEARCH_TRACE>{{search_trace}}</SEARCH_TRACE>
+    <STRUCTURED_EVIDENCE>{{structured_evidence}}</STRUCTURED_EVIDENCE>
+    <CHAT_HISTORY>{{chat_history}}</CHAT_HISTORY>
+    <USER_QUERY>{{user_query}}</USER_QUERY>
+    <OUTPUT_FORMAT>{{ctx.output_format}}</OUTPUT_FORMAT>
   "#
 }

@@ -28,7 +28,7 @@
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-family: inherit;
   font-size: 0.85rem;
 }
 
@@ -99,7 +99,7 @@
   align-items: center;
   justify-content: center;
   color: #666;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-family: inherit;
   font-size: 0.8rem;
   text-align: center;
 }

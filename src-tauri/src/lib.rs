@@ -1,3 +1,4 @@
+mod agent_runtime;
 mod ai;
 mod baml_client;
 mod db;
@@ -115,7 +116,7 @@ async fn vector_search_entries(
 ) -> Result<Vec<RetrievedDoc>, String> {
     let results = state
         .db
-        .get_similar_entries(embedding, n.unwrap_or(5))
+        .get_similar_entries(embedding, n.unwrap_or(5), None)
         .await
         .map_err(|err| err.to_string())?;
     Ok(results

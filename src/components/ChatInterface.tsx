@@ -3,6 +3,7 @@ import './ChatInterface.css'
 import { apiService } from '../services/api'
 import type { Document as CustomDocument, MessageMetadata, SearchIteration, ThreadMessage } from '../types'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 
 const nativeProviderModels = [
   {
@@ -18,6 +19,7 @@ const nativeProviderModels = [
     label: "OpenAI",
     value: "openai",
     models: [
+      { label: "GPT-6.3 Astra", value: "gpt-6.3-astra" },
       { label: "GPT-5.6 Sol", value: "gpt-5.6-sol"},
       { label: "GPT-5.6 Terra", value: "gpt-5.6-terra"},
       { label: "GPT-5.5", value: "gpt-5.5" }
@@ -65,6 +67,7 @@ const modelDisplayById: Record<string, ModelDisplay> = {
   'claude-fable-5': { model: 'Claude', variant: 'Fable 5' },
   'claude-opus-4-6': { model: 'Claude', variant: 'Opus 4.6' },
   'claude-sonnet-5': { model: 'Claude', variant: 'Sonnet 5' },
+  'gpt-6.3-astra': { model: 'GPT-6.3', variant: 'Astra' },
   'gpt-5.6-sol': { model: 'GPT-5.6', variant: 'Sol' },
   'gpt-5.6-terra': { model: 'GPT-5.6', variant: 'Terra' },
   'gpt-5.5': { model: 'GPT-5.5', variant: '' },
@@ -275,7 +278,7 @@ const ChatMessageCard = ({ message }: { message: Message }) => {
             onClick={toggleMetadata}
             title={hasMetadata ? 'Click to view message metadata' : undefined}
           >
-            <ReactMarkdown>{message.text}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown>
           </div>
         )}
       </div>
@@ -286,8 +289,8 @@ const ChatMessageCard = ({ message }: { message: Message }) => {
 const ChatInterface: React.FC<ChatInterfaceProps> = ({ setDocuments, threadId, initialMessage, autoSend, launchId }) => {
 
   const [selectedModel, setSelectedModel] = useState({
-    provider: "anthropic",
-    model: "claude-opus-4-6"
+    provider: "openai",
+    model: "gpt-6.3-astra"
   })
 
   const [messages, setMessages] = useState<Message[]>([makeWelcomeMessage()])

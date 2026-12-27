@@ -60,7 +60,7 @@
   flex-direction: column;
   gap: 0.45rem;
   padding: 1rem;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-family: inherit;
   font-size: 0.85rem;
 }
 

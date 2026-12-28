@@ -1,3 +1,5 @@
+pub mod access;
+
 use std::{
     collections::{BTreeSet, HashMap},
     path::PathBuf,
@@ -48,7 +50,64 @@ pub struct Db {
     config: DbConfig,
 }
 
+/// Headless clients get no connection handle or mutation methods.
+pub struct ReadIndex {
+    conn: Connection,
+}
+
+impl ReadIndex {
+    pub async fn open_existing(path: &std::path::Path) -> DbResult<Self> {
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(DbError::InvalidData(
+                "expected an absolute existing index directory".into(),
+            ));
+        }
+        let path = path.canonicalize()?;
+        let uri = path
+            .to_str()
+            .ok_or_else(|| DbError::InvalidData("index path must be UTF-8".into()))?;
+        let conn = lancedb::connect(uri).execute().await?;
+        let names = conn.table_names().execute().await?;
+        if !names.iter().any(|name| name == "journal") {
+            return Err(DbError::InvalidData(
+                "no journal table; index the journal in Zenfrog first".into(),
+            ));
+        }
+        for (name, expected) in [
+            ("journal", journal_schema(1)),
+            ("log_events", log_event_schema()),
+            ("taxonomy", taxonomy_schema()),
+            ("threads", thread_schema()),
+            ("messages", message_schema()),
+        ] {
+            if !names.iter().any(|n| n == name) {
+                continue;
+            }
+            let schema = conn.open_table(name).execute().await?.schema().await?;
+            for field in expected.fields() {
+                let actual = schema.field_with_name(field.name())?.data_type();
+                let valid = if field.name() == "embedding" {
+                    matches!(actual, DataType::FixedSizeList(item, dim) if *dim > 0 && item.data_type() == &DataType::Float32)
+                } else {
+                    actual == field.data_type()
+                };
+                if !valid {
+                    return Err(DbError::InvalidData(format!(
+                        "incompatible {name}.{}",
+                        field.name()
+                    )));
+                }
+            }
+        }
+        Ok(Self { conn })
+    }
+}
+
 impl Db {
+    pub fn index_path(&self) -> &std::path::Path {
+        &self.config.lance_path
+    }
+
     pub async fn connect(config: DbConfig) -> DbResult<Self> {
         std::fs::create_dir_all(&config.lance_path)?;
         let uri = config.lance_path.to_string_lossy();
@@ -72,6 +131,48 @@ impl Db {
         self.incremental_journal_ingest().await?;
         self.sync_taxonomy().await?;
         Ok(())
+    }
+
+    pub async fn citation_text(
+        &self,
+        source: &crate::models::SourceRef,
+    ) -> DbResult<Option<String>> {
+        let (table, id, date, title) = if source.label.starts_with('E') {
+            ("journal", "entry_id", "date", Some("title"))
+        } else if source.label.starts_with('L') {
+            ("log_events", "log_event_id", "datetime", None)
+        } else {
+            return Ok(None);
+        };
+        if !self.table_exists(table).await? {
+            return Ok(None);
+        }
+        let mut stream = self
+            .conn
+            .open_table(table)
+            .execute()
+            .await?
+            .query()
+            .only_if(format!("{id} = '{}'", escape_sql(&source.record_id)))
+            .limit(1)
+            .execute()
+            .await?;
+        while let Some(batch) = stream.try_next().await? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let text = string_column(&batch, "text")?.value(0);
+            let date = string_column(&batch, date)?.value(0);
+            let title = title
+                .map(|name| string_column(&batch, name).map(|s| s.value(0)))
+                .transpose()?
+                .unwrap_or_default();
+            let tags = list_string_value(list_string_column(&batch, "tags")?, 0);
+            if source.digest == crate::models::SourceRef::digest(date, title, text, &tags) {
+                return Ok(text.get(..source.excerpt_bytes).map(str::to_owned));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn get_recent_entries(&self, n: usize) -> DbResult<Vec<Entry>> {
@@ -1971,6 +2072,18 @@ mod tests {
     use super::*;
     use futures::TryStreamExt;
 
+    #[tokio::test]
+    async fn opening_missing_index_never_creates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        assert!(ReadIndex::open_existing(&missing).await.is_err());
+        assert!(!missing.exists());
+        assert!(ReadIndex::open_existing(dir.path()).await.is_err());
+        assert!(ReadIndex::open_existing(std::path::Path::new("."))
+            .await
+            .is_err());
+    }
+
     fn test_config() -> (tempfile::TempDir, DbConfig) {
         let dir = tempfile::tempdir().unwrap();
         let config = DbConfig {
@@ -2108,6 +2221,19 @@ mod tests {
 
         assert!(!first.log_event_id.is_empty());
         assert_ne!(first.log_event_id, "frontend-ignored");
+        let mut source = crate::models::SourceRef {
+            label: "L1".into(),
+            record_id: first.log_event_id.clone(),
+            digest: crate::models::SourceRef::digest(&first.datetime, "", &first.text, &first.tags),
+            excerpt_bytes: 3,
+            cited: true,
+        };
+        assert_eq!(
+            db.citation_text(&source).await.unwrap().as_deref(),
+            Some("fir")
+        );
+        source.digest.clear();
+        assert_eq!(db.citation_text(&source).await.unwrap(), None);
         assert!(!second.log_event_id.is_empty());
 
         let descending = db

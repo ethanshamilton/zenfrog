@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react'
+import { apiService } from '../services/api'
 import Toolbar from '../components/Toolbar'
 import './SettingsPage.css'
 
@@ -7,6 +9,12 @@ interface SettingsPageProps {
 }
 
 const SettingsPage = ({ onBackHome, onOpenTaxonomy }: SettingsPageProps) => {
+  const [indexPath, setIndexPath] = useState('Loading…')
+  useEffect(() => {
+    apiService.checkStatus().then(status => setIndexPath(status.index_path))
+      .catch(() => setIndexPath('Index path unavailable'))
+  }, [])
+
   return (
     <main className="settings-page">
       <Toolbar
@@ -22,6 +30,11 @@ const SettingsPage = ({ onBackHome, onOpenTaxonomy }: SettingsPageProps) => {
         <div className="settings-page-heading">
           <p>Settings</p>
           <h1>App configuration</h1>
+        </div>
+
+        <div className="settings-page-card">
+          <span>Journal index</span>
+          <code style={{ overflowWrap: 'anywhere', userSelect: 'text' }}>{indexPath}</code>
         </div>
 
         <button

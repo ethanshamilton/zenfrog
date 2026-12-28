@@ -2,6 +2,7 @@ import { useState, useEffect, useLayoutEffect, useRef } from 'react'
 import './ChatInterface.css'
 import { apiService } from '../services/api'
 import type { Document as CustomDocument, MessageMetadata, SearchIteration, ThreadMessage } from '../types'
+import DocumentViewer from './DocumentViewer'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -107,6 +108,16 @@ const MessageMetadataView = ({ metadata, onFlipBack }: { metadata: MessageMetada
         <h4>Message Metadata</h4>
         <button className="metadata-flip-back" onClick={onFlipBack}>Back</button>
       </div>
+
+      {metadata.evidence ? (
+        <section>
+          <h5>Evidence</h5>
+          <p>{metadata.evidence.retrieved} retrieved · {metadata.evidence.sent.length} sent · {metadata.evidence.sent.filter(s => s.cited).length} cited</p>
+          <p>{metadata.evidence.coverage}</p>
+          <p>{metadata.evidence.termination}</p>
+          {metadata.evidence.failed_tools.length > 0 && <p>Failed: {metadata.evidence.failed_tools.join(', ')}</p>}
+        </section>
+      ) : <p>Source verification unavailable for this message.</p>}
 
       <section>
         <h5>Model</h5>
@@ -236,6 +247,26 @@ const ModelPrefixLabel = ({ modelId }: { modelId: string }) => {
 const ChatMessageCard = ({ message }: { message: Message }) => {
   const [metadataOpen, setMetadataOpen] = useState(false)
   const hasMetadata = Boolean(message.metadata)
+  const dialog = useRef<HTMLDialogElement>(null)
+  const [passage, setPassage] = useState<CustomDocument | null>(null)
+  const activeSource = useRef('')
+
+  const openSource = async (label: string) => {
+    const source = message.metadata?.evidence?.sent.find(s => s.cited && s.label === label)
+    if (!source) return
+    activeSource.current = label
+    setPassage(null)
+    dialog.current?.showModal()
+    let content: string
+    try {
+      content = await apiService.citationText(source) ?? 'Source changed or was removed. The original passage cannot be verified.'
+    } catch {
+      content = 'Unable to load this source.'
+    }
+    const index = Number(label.slice(1)) - 1
+    const date = label.startsWith('E') ? message.metadata?.context_entries[index]?.date : message.metadata?.context_logs[index]?.datetime
+    if (activeSource.current === label) setPassage({ id: 1, title: `${label} · ${date ?? 'Source'}`, content })
+  }
   const fullAssistantModelId = message.metadata?.model.model || 'assistant'
 
   const toggleMetadata = () => {
@@ -278,7 +309,18 @@ const ChatMessageCard = ({ message }: { message: Message }) => {
             onClick={toggleMetadata}
             title={hasMetadata ? 'Click to view message metadata' : undefined}
           >
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.text}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
+              a: ({ href, children }) => {
+                if (!href?.startsWith('#source-')) return <a href={href}>{children}</a>
+                const label = href.slice(8)
+                if (!message.metadata?.evidence?.sent.some(s => s.cited && s.label === label)) return <span>Source unavailable</span>
+                return <button type="button" aria-label={`Open source ${label}`} onClick={e => { e.stopPropagation(); void openSource(label) }}>{label}</button>
+              }
+            }}>{message.text}</ReactMarkdown>
+            <dialog ref={dialog} aria-label="Cited passage" onClick={e => e.stopPropagation()}>
+              <form method="dialog"><button type="submit">Close</button></form>
+              {passage ? <DocumentViewer documents={[passage]} initiallyExpanded={1} /> : <p>Loading source…</p>}
+            </dialog>
           </div>
         )}
       </div>

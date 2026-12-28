@@ -59,7 +59,22 @@ export interface MessageContextChat {
     timestamp?: string | null
 }
 
+export interface SourceRef {
+    label: string
+    record_id: string
+    digest: string
+    excerpt_bytes: number
+    cited: boolean
+}
+
 export interface MessageMetadata {
+    evidence?: {
+        retrieved: number
+        sent: SourceRef[]
+        failed_tools: string[]
+        coverage: string
+        termination: string
+    }
     model: MessageModelMetadata
     personality?: MessagePersonalityMetadata | null
     context_entries: MessageContextEntry[]

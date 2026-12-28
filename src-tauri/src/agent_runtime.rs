@@ -265,7 +265,6 @@ pub struct EvidenceCandidate {
 
 #[derive(Debug, Clone)]
 pub struct Evidence {
-    pub id: String,
     pub item: EvidenceItem,
     pub distance: Option<f64>,
     pub sources: BTreeSet<String>,
@@ -326,9 +325,8 @@ impl EvidenceStore {
                 sources.insert(call.source().to_string());
                 self.order.push(id.clone());
                 self.items.insert(
-                    id.clone(),
+                    id,
                     Evidence {
-                        id,
                         item: candidate.item,
                         distance: candidate.distance,
                         sources,

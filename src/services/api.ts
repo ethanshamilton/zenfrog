@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
-import type { Thread, ThreadMessage, SearchIteration, MessageMetadata, Document as JournalDocument } from '../types'
+import type { Thread, ThreadMessage, SearchIteration, MessageMetadata, SourceRef, Document as JournalDocument } from '../types'
 
 export interface Entry {
   entry_id: string
@@ -79,6 +79,7 @@ export interface ChatResponse {
 }
 
 export interface StatusResponse {
+  index_path: string
   status: string
 }
 
@@ -88,6 +89,10 @@ type StreamEvent =
   | { type: 'Error'; data: { error: string } }
 
 export const apiService = {
+  citationText(source: SourceRef): Promise<string | null> {
+    return invoke('citation_text', { source })
+  },
+
   // Thread management methods
   async createThread(title?: string, initialMessage?: string): Promise<{ thread_id: string; created_at: string }> {
     return invoke('create_thread', {

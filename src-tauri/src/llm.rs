@@ -19,14 +19,14 @@ use crate::{
     },
     db::Db,
     models::{
-        ChatRequest, ChatResponse, Entry, LogEvent, Message, MessageContextEntry,
+        ChatRequest, ChatResponse, Entry, EvidenceReport, LogEvent, Message, MessageContextEntry,
         MessageContextLogEvent, MessageMetadata, MessageModelMetadata, MessagePersonalityMetadata,
-        RetrievedDoc, SearchIteration,
+        RetrievedDoc, SearchIteration, SourceRef,
     },
 };
 
 const DEFAULT_LIMIT: usize = 5;
-const MAX_CONTEXT_CHARS: usize = 48_000;
+const MAX_CONTEXT_BYTES: usize = 48_000;
 
 #[derive(Debug, Clone)]
 struct Personality {
@@ -472,6 +472,7 @@ fn response_metadata(
     retrieval_trace: Vec<SearchIteration>,
 ) -> MessageMetadata {
     MessageMetadata {
+        evidence: None,
         model: MessageModelMetadata {
             provider: req.provider.clone(),
             model: req.model.clone(),
@@ -574,43 +575,137 @@ fn trace_to_string(trace: &[SearchIteration]) -> String {
         .join("\n")
 }
 
-fn evidence_context(state: &AgentState) -> String {
-    let mut rendered = Vec::new();
-    let mut total = 0;
-    for evidence in state.evidence.ranked_round_robin() {
+fn recent_history(history: &str) -> &str {
+    let start = history.len().saturating_sub(12_000);
+    &history[history.ceil_char_boundary(start)..]
+}
+
+#[derive(Default)]
+struct SentEvidence {
+    prompt: String,
+    refs: Vec<SourceRef>,
+    entries: Vec<MessageContextEntry>,
+    logs: Vec<MessageContextLogEvent>,
+}
+
+fn evidence_context(state: &AgentState) -> SentEvidence {
+    let mut sent = SentEvidence::default();
+    let ranked = state.evidence.ranked_round_robin();
+    let count = ranked.len();
+    for (i, evidence) in ranked.into_iter().enumerate() {
         let sources = evidence
             .sources
             .iter()
             .cloned()
             .collect::<Vec<_>>()
             .join(",");
-        let needs = evidence
-            .need_ids
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(",");
-        let block = match &evidence.item {
-            EvidenceItem::Entry(entry) => format!(
-                "<JOURNAL_ENTRY evidence_id=\"{}\" id=\"{}\" date=\"{}\" title=\"{}\" type=\"{}\" sources=\"{}\" needs=\"{}\" distance=\"{}\" score=\"{}\">\nTags: {}\n{}\n</JOURNAL_ENTRY>",
-                evidence.id, entry.entry_id, entry.date, entry.title, entry.entry_type, sources, needs,
-                evidence.distance.map(|d| d.to_string()).unwrap_or_default(), evidence.score,
-                entry.tags.join(", "), entry.text
+        let (id, kind, date, title, tags, text) = match &evidence.item {
+            EvidenceItem::Entry(e) => (
+                format!("E{}", sent.entries.len() + 1),
+                e.entry_type.as_str(),
+                &e.date,
+                e.title.as_str(),
+                &e.tags,
+                &e.text,
             ),
-            EvidenceItem::Log(event) => format!(
-                "<LOG_EVENT evidence_id=\"{}\" id=\"{}\" datetime=\"{}\" sources=\"{}\" needs=\"{}\" score=\"{}\">\nTags: {}\n{}\n</LOG_EVENT>",
-                evidence.id, event.log_event_id, event.datetime, sources, needs, evidence.score,
-                event.tags.join(", "), event.text
+            EvidenceItem::Log(l) => (
+                format!("L{}", sent.logs.len() + 1),
+                "log",
+                &l.datetime,
+                "",
+                &l.tags,
+                &l.text,
             ),
         };
-        if total + block.len() > MAX_CONTEXT_CHARS {
-            rendered.push("<TRUNCATED>Lower-ranked evidence omitted.</TRUNCATED>".to_string());
-            break;
+        let budget = (MAX_CONTEXT_BYTES - sent.prompt.len()) / (count - i);
+        let mut excerpt = &text[..text.floor_char_boundary(budget.min(text.len()))];
+        loop {
+            let block = serde_json::json!({"id":id,"type":kind,"date":date,"title":title,"tags":tags,"needs":evidence.need_ids,"excerpted":excerpt.len()<text.len(),"text":excerpt}).to_string();
+            if block.len() < budget {
+                sent.refs.push(SourceRef {
+                    label: id,
+                    record_id: match &evidence.item {
+                        EvidenceItem::Entry(e) => e.entry_id.clone(),
+                        EvidenceItem::Log(l) => l.log_event_id.clone(),
+                    },
+                    digest: SourceRef::digest(date, title, text, tags),
+                    excerpt_bytes: excerpt.len(),
+                    cited: false,
+                });
+                sent.prompt.push_str(&block);
+                sent.prompt.push('\n');
+                match &evidence.item {
+                    EvidenceItem::Entry(e) => {
+                        let mut ctx = entry_to_context(e, evidence.distance, &sources);
+                        ctx.text = Some(excerpt.to_owned());
+                        sent.entries.push(ctx);
+                    }
+                    EvidenceItem::Log(l) => {
+                        let mut ctx = log_event_to_context(l, &sources);
+                        ctx.text = Some(excerpt.to_owned());
+                        sent.logs.push(ctx);
+                    }
+                }
+                break;
+            }
+            let Some(size) = excerpt.len().checked_sub(block.len() + 1 - budget) else {
+                break;
+            };
+            excerpt = &excerpt[..excerpt.floor_char_boundary(size)];
         }
-        total += block.len();
-        rendered.push(block);
     }
-    rendered.join("\n\n")
+    sent
+}
+
+fn validate_citations(response: &str, sources: &mut [SourceRef]) -> String {
+    regex::Regex::new(r"\[([EL][0-9]+)\]")
+        .unwrap()
+        .replace_all(response, |caps: &regex::Captures<'_>| {
+            if let Some(source) = sources.iter_mut().find(|s| s.label == caps[1]) {
+                source.cited = true;
+                format!("[{}](#source-{})", source.label, source.label)
+            } else {
+                "[source unavailable]".into()
+            }
+        })
+        .into_owned()
+}
+
+#[test]
+fn excerpts_do_not_displace_later_sources() {
+    let mut state = AgentState::new(vec![("a".into(), "logs".into())], Budgets::default());
+    let call = ToolCall::RecentLogs {
+        need_id: "a".into(),
+        limit: 2,
+        reasoning: String::new(),
+    };
+    let logs = ["🐸".repeat(20_000), "later".into()]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| EvidenceCandidate {
+            item: EvidenceItem::Log(LogEvent {
+                log_event_id: i.to_string(),
+                datetime: "2025-01-01".into(),
+                text,
+                tags: vec![],
+            }),
+            distance: None,
+        })
+        .collect();
+    state.evidence.add(&call, logs, 2);
+    let mut sent = evidence_context(&state);
+    assert_eq!(
+        validate_citations("[L1] [E9]", &mut sent.refs),
+        "[L1](#source-L1) [source unavailable]"
+    );
+    assert!(sent.refs[0].cited && !sent.refs[1].cited);
+    assert!(sent.prompt.len() <= MAX_CONTEXT_BYTES);
+    assert_eq!(sent.logs.len(), 2);
+    assert_eq!(sent.logs[1].text.as_deref(), Some("later"));
+    for (line, log) in sent.prompt.lines().zip(sent.logs) {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["text"].as_str(), log.text.as_deref());
+    }
 }
 
 fn evidence_review_summary(state: &AgentState) -> String {
@@ -619,7 +714,8 @@ fn evidence_review_summary(state: &AgentState) -> String {
         .ranked_round_robin()
         .into_iter()
         .take(24)
-        .map(|evidence| {
+        .enumerate()
+        .map(|(i, evidence)| {
             let (kind, date, text) = match &evidence.item {
                 EvidenceItem::Entry(entry) => ("entry", entry.date.as_str(), entry.text.as_str()),
                 EvidenceItem::Log(event) => ("log", event.datetime.as_str(), event.text.as_str()),
@@ -627,7 +723,7 @@ fn evidence_review_summary(state: &AgentState) -> String {
             let excerpt = text.chars().take(500).collect::<String>();
             format!(
                 "{} kind={} date={} needs={} sources={} score={:.5}\n{}",
-                evidence.id,
+                i + 1,
                 kind,
                 date,
                 evidence
@@ -648,28 +744,6 @@ fn evidence_review_summary(state: &AgentState) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
-}
-
-fn evidence_metadata(
-    state: &AgentState,
-) -> (Vec<MessageContextEntry>, Vec<MessageContextLogEvent>) {
-    let mut entries = Vec::new();
-    let mut logs = Vec::new();
-    for evidence in state.evidence.ranked_round_robin() {
-        let source = evidence
-            .sources
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(",");
-        match &evidence.item {
-            EvidenceItem::Entry(entry) => {
-                entries.push(entry_to_context(entry, evidence.distance, &source))
-            }
-            EvidenceItem::Log(event) => logs.push(log_event_to_context(event, &source)),
-        }
-    }
-    (entries, logs)
 }
 
 async fn execute_agent_tool(db: &Db, call: ToolCall) -> ToolOutcome {
@@ -773,10 +847,17 @@ where
     let mut budgets = Budgets::default();
     budgets.per_call_limit = req.top_k.unwrap_or(DEFAULT_LIMIT as i32).clamp(1, 10) as usize;
 
+    let history = load_chat_history(db, &req).await?;
+    let history = format_messages(&history, req.message_history.as_deref());
+    let messages = recent_history(&history);
+    let question = format!(
+        "Conversation for resolving references only:\n{messages}\nCurrent question: {}",
+        req.query
+    );
     let plan = client
         .AgentPlanner
         .call(
-            req.query.as_str(),
+            question.as_str(),
             current_date.as_str(),
             budgets.max_batch as i64,
             budgets.per_call_limit as i64,
@@ -822,7 +903,7 @@ where
         let review = client
             .AgentReviewer
             .call(
-                req.query.as_str(),
+                question.as_str(),
                 current_date.as_str(),
                 state.needs_summary().as_str(),
                 evidence_summary.as_str(),
@@ -854,9 +935,6 @@ where
         }
     }
 
-    let history = load_chat_history(db, &req).await?;
-    let mut messages = format_messages(&history, req.message_history.as_deref());
-    messages.push_str(&format!("\n\n[USER]: <QUERY>{}</QUERY>", req.query));
     let evidence = evidence_context(&state);
     let trace = trace_to_string(&state.trace);
     let coverage = state.coverage_summary();
@@ -875,8 +953,8 @@ where
         .AgentSynthesizer
         .call(
             req.query.as_str(),
-            messages.as_str(),
-            evidence.as_str(),
+            messages,
+            evidence.prompt.as_str(),
             coverage.as_str(),
             termination.as_str(),
             trace.as_str(),
@@ -887,17 +965,31 @@ where
         .await
         .map_err(|err| err.to_string())?;
 
-    let (context_entries, context_logs) = evidence_metadata(&state);
+    let mut sent = evidence.refs;
+    let response = validate_citations(&response, &mut sent);
+    let mut metadata = response_metadata(
+        &req,
+        personality.as_ref(),
+        evidence.entries,
+        evidence.logs,
+        state.trace,
+    );
+    metadata.evidence = Some(EvidenceReport {
+        retrieved: state.evidence.len(),
+        sent,
+        coverage,
+        termination,
+        failed_tools: state
+            .attempts
+            .iter()
+            .filter(|a| a.error.is_some())
+            .map(|a| a.tool.clone())
+            .collect(),
+    });
     Ok(ChatResponse {
         response,
-        docs: docs_from_context(&context_entries),
+        docs: docs_from_context(&metadata.context_entries),
         thread_id: req.thread_id.clone(),
-        message_metadata: Some(response_metadata(
-            &req,
-            personality.as_ref(),
-            context_entries,
-            context_logs,
-            state.trace,
-        )),
+        message_metadata: Some(metadata),
     })
 }

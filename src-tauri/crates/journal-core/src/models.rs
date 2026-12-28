@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusResponse {
+    pub index_path: String,
     pub status: String,
 }
 
@@ -81,7 +82,35 @@ pub struct SearchIteration {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceRef {
+    pub label: String,
+    pub record_id: String,
+    pub digest: String,
+    pub excerpt_bytes: usize,
+    pub cited: bool,
+}
+
+impl SourceRef {
+    pub fn digest(date: &str, title: &str, text: &str, tags: &[String]) -> String {
+        use sha2::{Digest, Sha256};
+        let data = serde_json::json!([date, title, text, tags]).to_string();
+        format!("{:x}", Sha256::digest(data.as_bytes()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceReport {
+    pub retrieved: usize,
+    pub sent: Vec<SourceRef>,
+    pub failed_tools: Vec<String>,
+    pub coverage: String,
+    pub termination: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<EvidenceReport>,
     pub model: MessageModelMetadata,
     pub personality: Option<MessagePersonalityMetadata>,
     #[serde(default)]

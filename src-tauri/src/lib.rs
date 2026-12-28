@@ -1,10 +1,8 @@
 mod agent_runtime;
-mod ai;
 mod baml_client;
-mod db;
-mod ingestion;
 mod llm;
-mod models;
+
+use journal_core::{ai, db, models};
 
 use std::{collections::HashMap, path::PathBuf, sync::Mutex};
 
@@ -70,11 +68,27 @@ fn resolve_db_config(app: &tauri::App) -> Result<DbConfig, String> {
 }
 
 #[tauri::command]
-async fn get_status(status: State<'_, Mutex<AppStatus>>) -> Result<StatusResponse, String> {
+async fn get_status(
+    state: State<'_, DbState>,
+    status: State<'_, Mutex<AppStatus>>,
+) -> Result<StatusResponse, String> {
     let status = status.lock().map_err(|err| err.to_string())?;
     Ok(StatusResponse {
         status: status.status.clone(),
+        index_path: state.db.index_path().display().to_string(),
     })
+}
+
+#[tauri::command]
+async fn citation_text(
+    state: State<'_, DbState>,
+    source: SourceRef,
+) -> Result<Option<String>, String> {
+    state
+        .db
+        .citation_text(&source)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -409,6 +423,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            citation_text,
             journal_chat,
             get_recent_entries,
             list_tags,

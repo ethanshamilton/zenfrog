@@ -4,10 +4,11 @@ import type { Document } from '../types'
 
 interface DocumentViewerProps {
   documents: Document[]
+  initiallyExpanded?: number
 }
 
-const DocumentViewer = ({ documents }: DocumentViewerProps) => {
-  const [expandedDocumentId, setExpandedDocumentId] = useState<number | null>(null)
+const DocumentViewer = ({ documents, initiallyExpanded }: DocumentViewerProps) => {
+  const [expandedDocumentId, setExpandedDocumentId] = useState<number | null>(initiallyExpanded ?? null)
 
   return (
     <div className="document-viewer">
